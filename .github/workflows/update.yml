@@ -1,0 +1,105 @@
+name: Update data
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Fetch upstream data
+        shell: bash
+        run: |
+          set -e
+          mkdir -p data
+          API="https://api.tarkov.dev/graphql"
+
+          cat > items.gql <<'EOF'
+          { items(lang:ru) {
+            id name shortName width height basePrice avg24hPrice types
+            categories { name } iconLink
+          } }
+          EOF
+          jq -c --rawfile q items.gql '{query:$q}' <<<'{}' > items.body.json
+          curl -sS -X POST -H "Content-Type: application/json" -d @items.body.json "$API" > items.raw.json
+
+          cat > tasks.gql <<'EOF'
+          { tasks(lang:ru) {
+            id name normalizedName minPlayerLevel kappaRequired lightkeeperRequired wikiLink
+            trader { id name normalizedName }
+            map { id name normalizedName nameId }
+            taskRequirements { task { id } status }
+            objectives {
+              id description type optional
+              maps { id name normalizedName nameId }
+              ... on TaskObjectiveItem { items { id name } count foundInRaid }
+              ... on TaskObjectiveQuestItem {
+                questItem { id name } count
+                possibleLocations { map { id name normalizedName } positions { x y z } }
+              }
+              ... on TaskObjectiveMark { markerItem { id name } }
+              ... on TaskObjectivePlayerLevel { playerLevel }
+              ... on TaskObjectiveTraderLevel { trader { id name } level }
+              ... on TaskObjectiveTraderStanding { trader { id name } value compareMethod }
+              ... on TaskObjectiveShoot { targetNames count shotType usingWeapon { id name } zoneNames }
+              ... on TaskObjectiveBuildItem { item { id name } }
+            }
+          } }
+          EOF
+          jq -c --rawfile q tasks.gql '{query:$q}' <<<'{}' > tasks.body.json
+          curl -sS -X POST -H "Content-Type: application/json" -d @tasks.body.json "$API" > tasks.raw.json
+
+          if jq -e '.errors' items.raw.json > /dev/null; then
+            echo "Items errors:"; jq '.errors' items.raw.json
+            exit 0
+          fi
+          if jq -e '.errors' tasks.raw.json > /dev/null; then
+            echo "Tasks errors:"; jq '.errors' tasks.raw.json
+            exit 0
+          fi
+
+          jq '{items: [.data.items[] | {
+            bsgID: .id,
+            name: .name,
+            shortName: .shortName,
+            price: (.basePrice // 0),
+            fleaPrice: (.avg24hPrice // 0),
+            slots: ([(.width // 1) * (.height // 1), 1] | max),
+            categories: ((.categories // []) | map(.name)),
+            iconLink: .iconLink,
+            nameEn: .name
+          }]}' items.raw.json > data/items.json
+
+          jq '[.data.items[] | select(.avg24hPrice > 0) | {key: .id, value: .avg24hPrice}] | from_entries' \
+            items.raw.json > data/prices.json
+
+          jq '{schemaVersion: 1, tasks: .data.tasks}' tasks.raw.json > data/quests.json
+
+          jq -n --arg ts "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+                --argjson items "$(jq '.items | length' data/items.json)" \
+                --argjson tasks "$(jq '.tasks | length' data/quests.json)" \
+            '{state:"ok", detail:"auto", timestamp:$ts, items:$items, tasks:$tasks}' \
+            > data/status.json
+
+          rm -f items.gql tasks.gql items.body.json tasks.body.json items.raw.json tasks.raw.json
+          echo "items=$(jq '.items | length' data/items.json) tasks=$(jq '.tasks | length' data/quests.json)"
+
+      - name: Commit if changed
+        shell: bash
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add data/
+          if git diff --cached --quiet; then
+            echo "No changes"
+            exit 0
+          fi
+          git commit -m "data: $(date -u +%Y-%m-%d)"
+          git push
